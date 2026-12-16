@@ -8,7 +8,7 @@ console.log("Date: 2026/12/6 10:08:37"),console.log("Version: 4.0.0-beta5"),cons
  *   2. Imported directly by Node.js unit/integration tests (surge/test_shenzhen_aqi.mjs)
  */
 
-const __SZ_VERSION = "sz.6";
+const __SZ_VERSION = "sz.7";
 const __SZ_LIST_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/hourList/street";
 const __SZ_NOW_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/presentHour/street";
 const __SZ_TREND_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/trend/street";
@@ -838,7 +838,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       metadata: {
         ...b,
         attributionUrl: detailUrl,
-        expireTime: now + 1800,
+        expireTime: now + 3600,
         language: lang,
         latitude: __szFiniteNum(b.latitude) ?? o,
         longitude: __szFiniteNum(b.longitude) ?? rLon,

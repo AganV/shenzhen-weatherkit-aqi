@@ -207,6 +207,7 @@ test("Full Weather flow: live fetch -> rt-cur lock -> rt-grace on next hour :05"
   assert.equal(out1.previousDayComparison, "WORSE");
   assert.match(out1.metadata.providerName, /示例街道站A \(10:00 · US EPA 2024\)/);
   assert.match(out1.metadata.attributionUrl, /pointype=streetStation/);
+  assert.equal(out1.metadata.expireTime - out1.metadata.readTime, 3600);
   const m1 = env.lastMetric();
   assert.equal(m1.rt, "rt-live");
   assert.equal(m1.hist, "hist-live");
