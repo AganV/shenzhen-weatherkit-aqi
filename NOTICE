@@ -1,0 +1,18 @@
+Shenzhen WeatherKit AQI (US EPA 2024 Direct Edition)
+Copyright 2026 AganV
+
+This project includes derivative works based on:
+  NSRingo/WeatherKit (iRingo WeatherKit)
+  https://github.com/NSRingo/WeatherKit
+  Licensed under the Apache License, Version 2.0
+
+Summary of modifications applied to upstream iRingo WeatherKit bundles:
+  1. Added Shenzhen MEEB direct air quality injection (src/shenzhen_aqi.js)
+     using US EPA 2024 AQI breakpoints (EPA-454/B-24-002), four-tier caching,
+     Apple Maps aq-only fast path, and structured [SZ_METRIC] telemetry.
+  2. Added /ishenzhenair/PointDetail mobile web deep-link helper for direct
+     station navigation from Apple Weather attribution links.
+  3. Applied compatibility patches for iRingo v4.0.0-beta5:
+     - WK2 forecastNextHour undefined assignment guard
+     - WK3 airQuality non-finite float sanitizer
+     - WK3 minutely precipitation probability & endTime=0 fixes

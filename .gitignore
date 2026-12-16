@@ -1,0 +1,15 @@
+# Unmodified upstream release bundles (downloaded on demand via --fetch-upstream)
+upstream/
+
+# Never commit any air quality data, databases, or local logs
+*.db
+*.sqlite
+*.sqlite3
+*.csv
+*.log
+report.json
+
+# Python / OS / Editor artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
