@@ -7,7 +7,7 @@
  *   2. Imported directly by Node.js unit/integration tests (surge/test_shenzhen_aqi.mjs)
  */
 
-const __SZ_VERSION = "sz.7";
+const __SZ_VERSION = "sz.8";
 const __SZ_LIST_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/hourList/street";
 const __SZ_NOW_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/presentHour/street";
 const __SZ_TREND_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/trend/street";
@@ -18,7 +18,7 @@ const __SZ_HIST_KEY = "SZ_MEEB_HIST_V1";
 const __SZ_HL_KEY = "SZ_MEEB_HL_V1";
 
 const __SZ_MAX_LRU = 24;
-const __SZ_GRACE_MIN = 12;
+const __SZ_GRACE_MIN = 17;
 const __SZ_DIR_TTL_S = 86400;      // 24h station directory cache
 const __SZ_HL_TTL_S = 600;         // 10m city-wide hourList snapshot cache
 const __SZ_HL_FALLBACK_TTL_S = 900;// 15m snapshot acceptable for fallback
@@ -553,6 +553,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     let rtSrc = "rt-live";
     let rtData = null;
     let rtPatch = null;
+    let liveHlSnap = dirRes.snap;
 
     // 1. Check existing per-station rt cache & fresh city-wide hourList snapshot
     if (rtEntry && rtEntry.ts && Array.isArray(rtEntry.v) && __szIsValidRow(rtEntry, now)) {
@@ -599,12 +600,13 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
         rtFresh = true;
         rtSrc = "hl-hit";
         rtData = validPrimHl;
-      } else {
+      } else if (!hlSnapFresh) {
         const tHl = __szNowMs();
         try {
           const hlRes = await __szFetchHourList(Math.min(timeoutMs, 2000));
           metric.hlMs = Math.max(0, Math.round(__szNowMs() - tHl));
           __szSaveHourListCaches(now, hlRes);
+          liveHlSnap = hlRes.snap;
           const row = hlRes.snap[primCode];
           if (__szIsValidRow(row, now)) {
             rtFresh = true;
@@ -716,7 +718,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     let chosenData = rtData;
 
     if (!chosenData) {
-      let fallbackSnap = dirRes.snap;
+      let fallbackSnap = liveHlSnap;
       let usedCachedSnap = false;
       if (!fallbackSnap && hlCacheInit?.d && hlCacheAge < __SZ_HL_FALLBACK_TTL_S) {
         fallbackSnap = hlCacheInit.d;
@@ -743,8 +745,10 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
             chosenSt = st;
             chosenDist = dist;
             chosenData = row;
-            rtSrc = usedCachedSnap ? "hl-cache-fallback" : "hl-fallback";
-            if (st[0] === primCode && (!rtPatch || !rtPatch.ts)) {
+            rtSrc = reqMeta.isAqOnly
+              ? (usedCachedSnap ? "hl-hit" : "hl-live")
+              : (usedCachedSnap ? "hl-cache-fallback" : "hl-fallback");
+            if (!reqMeta.isAqOnly && st[0] === primCode && (!rtPatch || !rtPatch.ts)) {
               rtPatch = { f: 0, u: now, e: now, ts: row.ts, v: row.v };
             }
             break;

@@ -227,7 +227,8 @@ test("Full Weather flow: live fetch -> rt-cur lock -> rt-grace on next hour :05"
   assert.equal(env.lastMetric().rt, "rt-cur");
   assert.equal(env.lastMetric().hist, "hist-hit");
 
-  env.setClockSec(h10 + 65 * 60);
+  // :16 is still within 17m grace period -> rt-grace, 0 network calls!
+  env.setClockSec(h10 + 76 * 60);
   const out3 = await sz.__szInjectAirQuality(
     {},
     DEFAULT_SETTINGS,
@@ -237,6 +238,62 @@ test("Full Weather flow: live fetch -> rt-cur lock -> rt-grace on next hour :05"
   assert.equal(out3.index, out1.index);
   assert.equal(env.calls.length, 8);
   assert.equal(env.lastMetric().rt, "rt-grace");
+
+  // :17 exits grace period -> triggers presentHour probe
+  env.setClockSec(h10 + 77 * 60);
+  const out4 = await sz.__szInjectAirQuality(
+    {},
+    DEFAULT_SETTINGS,
+    { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } },
+    FULL_REQ_CTX,
+  );
+  assert.ok(out4);
+  assert.equal(env.calls.length, 9);
+  assert.equal(env.lastMetric().rt, "rt-live");
+});
+
+test("Apple Maps aq-only does NOT re-fetch hourList when fresh snapshot lacks nearest station", async () => {
+  const h10 = sz.__szParseTs("2026-12-16 10:00:00");
+  // Place Station B 3km from Station A so neighbor fallback is within 10.5km
+  const nearLat = STATION_A_LAT_WGS + 0.02;
+  const nearLon = STATION_A_LON_WGS + 0.02;
+  const [aLat, aLon] = sz.__szWgs2Gcj(STATION_A_LAT_WGS, STATION_A_LON_WGS);
+  const [nLat, nLon] = sz.__szWgs2Gcj(nearLat, nearLon);
+  let hlCalls = 0;
+
+  const env = makeMockEnv(h10 + 25 * 60, async (url) => {
+    if (url === sz.__SZ_LIST_URL) {
+      hlCalls++;
+      return {
+        ok: true,
+        statusCode: 200,
+        body: JSON.stringify({
+          data: [
+            // Nearest station has missing/null pollutants
+            { pointCode: "TEST_EMPTY", county: "福田区", pointName: "缺值站", latitude: aLat, longitude: aLon, hierarchy: "1", updateTime: fmtBjTime(h10 - 3600), pm25: "-", pm10: "-", o3: "-", no2: "-", so2: "-", co: "-" },
+            // Neighbor 3km away has valid values
+            { pointCode: "TEST_NEIGHBOR", county: "福田区", pointName: "邻近有效站", latitude: nLat, longitude: nLon, hierarchy: "1", updateTime: fmtBjTime(h10 - 3600), pm25: "16", pm10: "28", o3: "45", no2: "20", so2: "7", co: "0.7" },
+          ],
+        }),
+      };
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+
+  // 1st Maps call: fetches hourList once (for dir + snapshot), falls back to neighbor
+  const out1 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, MAPS_REQ_CTX);
+  assert.ok(out1);
+  assert.match(out1.metadata.providerName, /邻近有效站/);
+  assert.equal(hlCalls, 1);
+
+  // 2nd Maps call 15s later on same missing-data station: MUST use fresh cached snapshot (0 extra hourList calls!)
+  env.advanceSec(15);
+  const out2 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, MAPS_REQ_CTX);
+  assert.ok(out2);
+  assert.match(out2.metadata.providerName, /邻近有效站/);
+  assert.equal(hlCalls, 1);
+  assert.equal(env.lastMetric().rt, "hl-hit");
+  assert.equal(env.lastMetric().hlMs, 0);
 });
 
 test("Apple Maps pan storm: 1 city-wide hourList serves multiple stations with 0 presentHour & 0 trend", async () => {
