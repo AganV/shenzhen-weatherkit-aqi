@@ -1,13 +1,13 @@
 /*
  * Shenzhen MEEB Direct Air Quality (US EPA 2024) Module for iRingo WeatherKit
- * Version: 4.0.0-beta5-sz.11
+ * Version: 4.0.0-beta5-sz.12
  *
  * Designed to be both:
  *   1. Embedded directly into iRingo WeatherKit response.bundle.js via patch_weatherkit.py
  *   2. Imported directly by Node.js unit/integration tests (tests/test_shenzhen_aqi.mjs)
  */
 
-const __SZ_VERSION = "sz.11";
+const __SZ_VERSION = "sz.12";
 const __SZ_LIST_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/hourList/street";
 const __SZ_NOW_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/presentHour/street";
 const __SZ_TREND_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/trend/street";
@@ -28,9 +28,7 @@ const __SZ_RT_STALE_COOLDOWN_S = 1500;// 25m cooldown when primary station is co
 const __SZ_HIST_BACKOFF_S = 600;      // 10m trend error backoff (up from 300s)
 const __SZ_RT_MAX_STALE_S = 9000;     // 2.5h (150m) hard staleness cutoff for primary presentHour
 const __SZ_HL_MAX_STALE_S = 10800;    // 3h (180m) staleness cutoff for hourList fallback
-const __SZ_EXPIRE_ALIGN_MIN = 20;     // Align Apple Weather refresh to :20 past the hour (after MEEB :17-:19 publish)
-const __SZ_EXPIRE_FRESH_MIN_S = 1800; // >=30m floor when serving current-hour data (max 80m, aligned to next :20)
-const __SZ_EXPIRE_LAG_MIN_S = 900;    // >=15m floor when serving previous-hour/lagging data (max 20m, aligned to cur :20)
+const __SZ_EXPIRE_S = 3600;           // Must match iRingo currentWeather expireTime (1h) so iOS weatherd never hides expired AQI while currentWeather is still cached
 const __SZ_MAPS_RT_FRESH_S = 5400;    // 1.5h rt freshness acceptable for Maps probes
 const __SZ_HIST_WINDOW_S = 187200;    // 52h rolling history window
 
@@ -247,14 +245,6 @@ function __szExtractRow(x) {
 
 function __szIsValidRow(row, now, maxStaleS = __SZ_RT_MAX_STALE_S) {
   return !!(row && row.ts && Array.isArray(row.v) && now - row.ts <= maxStaleS && row.ts - now <= 3600);
-}
-
-function __szCalcExpireTime(now, curHour, dataTs) {
-  const alignS = __SZ_EXPIRE_ALIGN_MIN * 60;
-  if (dataTs >= curHour) {
-    return Math.max(now + __SZ_EXPIRE_FRESH_MIN_S, curHour + 3600 + alignS);
-  }
-  return Math.max(now + __SZ_EXPIRE_LAG_MIN_S, curHour + alignS);
 }
 
 function __szPruneLRU(obj, maxN) {
@@ -972,7 +962,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     const lang = b.language || a?.qWeather?.weatherKitLanguage || "zh-CN";
     const ptype = isGk ? "nationalControl" : "streetStation";
     const detailUrl = `https://ep.meeb.sz.gov.cn:8443/ishenzhenair/PointDetail?pointCode=${encodeURIComponent(code)}&pointName=${encodeURIComponent(pname)}&county=${encodeURIComponent(county)}&pointype=${ptype}&v=2`;
-    const expireTime = __szCalcExpireTime(now, curHour, chosenData.ts);
+    const expireTime = now + __SZ_EXPIRE_S;
     const out = {
       ...t,
       categoryIndex: calc.categoryIndex,
@@ -1044,7 +1034,6 @@ if (typeof module !== "undefined" && module.exports) {
     __szWgs2Gcj,
     __szDistKm,
     __szCalcEpa,
-    __szCalcExpireTime,
     __szCmpCat,
     __szPruneLRU,
     __szParseReqMeta,

@@ -207,11 +207,10 @@ test("Full Weather flow: live fetch -> rt-cur lock -> rt-grace on next hour :05"
   assert.equal(out1.previousDayComparison, "WORSE");
   assert.match(out1.metadata.providerName, /示例街道站A \(10:00 · US EPA 2024\)/);
   assert.match(out1.metadata.attributionUrl, /pointype=streetStation/);
-  // Fetched at 10:25 with fresh 10:00 data -> aligned to next hour :20 (11:20, 55m TTL)
-  assert.equal(out1.metadata.expireTime, h10 + 80 * 60);
-  assert.equal(out1.metadata.expireTime - out1.metadata.readTime, 3300);
+  // expireTime strictly matches iRingo currentWeather (1h = 3600s) so iOS weatherd never hides AQI mid-hour
+  assert.equal(out1.metadata.expireTime - out1.metadata.readTime, 3600);
   const m1 = env.lastMetric();
-  assert.equal(m1.expMin, 55);
+  assert.equal(m1.expMin, 60);
   assert.equal(m1.rt, "rt-live");
   assert.equal(m1.hist, "hist-live");
   assert.equal(m1.histOk, 6);
@@ -495,7 +494,7 @@ test("analyze_logs.py parses SZ_METRIC telemetry and daily summaries accurately"
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("P0-1, P0-2 & sz.10-11: Stale primary promotes neighbor to first-class presentHour, uses clock-aligned expireTime, and recovers cleanly", async () => {
+test("P0-1, P0-2 & sz.10-12: Stale primary promotes neighbor to first-class presentHour, keeps 1h expireTime synced with currentWeather, and recovers cleanly", async () => {
   const h10 = sz.__szParseTs("2026-12-16 10:00:00");
   const nearLat = STATION_A_LAT_WGS + 0.02;
   const nearLon = STATION_A_LON_WGS + 0.02;
@@ -551,24 +550,23 @@ test("P0-1, P0-2 & sz.10-11: Stale primary promotes neighbor to first-class pres
     throw new Error(`unexpected ${url}`);
   });
 
-  // 1st call (10:40): primary >2.5h stale -> falls back to 2h40m hourList neighbor, clock-aligned lag expireTime = 15m (10:55), backfills neighbor trend
+  // 1st call (10:40): primary >2.5h stale -> falls back to 2h40m hourList neighbor, expireTime stays 3600s synced with currentWeather, backfills neighbor trend
   const out1 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
   assert.ok(out1);
   assert.match(out1.metadata.providerName, /邻近正常站 \(08:00/);
   assert.equal(out1.previousDayComparison, "MUCH_WORSE");
-  assert.equal(out1.metadata.expireTime - out1.metadata.readTime, 900);
+  assert.equal(out1.metadata.expireTime - out1.metadata.readTime, 3600);
   assert.deepEqual(nowStations, ["TEST_PRIM"]);
   assert.ok(trendStations.includes("TEST_NBR"));
 
-  // 2nd call (10:45, inside 25m cooldown): promotes TEST_NBR to first-class presentHour -> gets fresh 10:00 + clock-aligned expireTime=11:20 (35m) + hist-hit!
+  // 2nd call (10:45, inside 25m cooldown): promotes TEST_NBR to first-class presentHour -> gets fresh 10:00 + expireTime=3600s + hist-hit!
   const trendBefore2 = trendStations.length;
   env.advanceSec(300);
   const out2 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
   assert.ok(out2);
   assert.match(out2.metadata.providerName, /邻近正常站 \(10:00/);
   assert.equal(out2.previousDayComparison, "MUCH_WORSE");
-  assert.equal(out2.metadata.expireTime, h10 + 80 * 60);
-  assert.equal(out2.metadata.expireTime - out2.metadata.readTime, 2100);
+  assert.equal(out2.metadata.expireTime - out2.metadata.readTime, 3600);
   assert.deepEqual(nowStations, ["TEST_PRIM", "TEST_NBR"]);
   assert.equal(trendStations.length, trendBefore2);
   assert.equal(env.lastMetric().rt, "rt-live");
@@ -590,7 +588,7 @@ test("P0-1, P0-2 & sz.10-11: Stale primary promotes neighbor to first-class pres
   assert.ok(out4);
   assert.match(out4.metadata.providerName, /邻近正常站 \(10:00/);
   assert.equal(env.lastMetric().rt, "rt-neighbor-fallback");
-  assert.equal(out4.metadata.expireTime - out4.metadata.readTime, 900); // 11:12 with 10:00 data -> max(11:27, 11:20) = 11:27 (15m)
+  assert.equal(out4.metadata.expireTime - out4.metadata.readTime, 3600);
 
   // 5th call (12:25, cooldown expired, primary RECOVERED): automatically switches back to TEST_PRIM with fresh 12:00!
   primaryRecovered = true;
@@ -599,39 +597,7 @@ test("P0-1, P0-2 & sz.10-11: Stale primary promotes neighbor to first-class pres
   assert.ok(out5);
   assert.match(out5.metadata.providerName, /主站停更 \(12:00/);
   assert.equal(env.lastMetric().rt, "rt-live");
-  assert.equal(out5.metadata.expireTime, h10 + 3 * 3600 + 20 * 60); // aligned to 13:20 (55m)
-  assert.equal(out5.metadata.expireTime - out5.metadata.readTime, 3300);
-});
-
-test("sz.11: Clock-aligned __szCalcExpireTime respects :20 alignment and strict TTL floors across all 60 minutes", () => {
-  const h20 = sz.__szParseTs("2026-12-23 20:00:00");
-  const h21 = h20 + 3600;
-  const h22 = h20 + 7200;
-
-  // Fresh current-hour (20:00 data fetched during 20:xx) -> next hour :20 (21:20), floor 30m
-  assert.equal(sz.__szCalcExpireTime(h20 + 20 * 60, h20, h20), h21 + 20 * 60); // 20:20 -> 21:20 (60m)
-  assert.equal(sz.__szCalcExpireTime(h20 + 25 * 60, h20, h20), h21 + 20 * 60); // 20:25 -> 21:20 (55m)
-  assert.equal(sz.__szCalcExpireTime(h20 + 50 * 60, h20, h20), h21 + 20 * 60); // 20:50 -> 21:20 (30m)
-  assert.equal(sz.__szCalcExpireTime(h20 + 55 * 60, h20, h20), h21 + 25 * 60); // 20:55 -> 21:25 (30m floor)
-  assert.equal(sz.__szCalcExpireTime(h20 + 59 * 60, h20, h20), h21 + 29 * 60); // 20:59 -> 21:29 (30m floor)
-
-  // Previous-hour / lagging (20:00 data fetched during 21:xx) -> cur hour :20 (21:20), floor 15m
-  // Specifically verifies 21:01 with 20:00 data aligns to 21:20 (19m), NOT +1h (22:01)!
-  assert.equal(sz.__szCalcExpireTime(h21 + 0 * 60, h21, h20), h21 + 20 * 60);  // 21:00 -> 21:20 (20m)
-  assert.equal(sz.__szCalcExpireTime(h21 + 1 * 60, h21, h20), h21 + 20 * 60);  // 21:01 -> 21:20 (19m)
-  assert.equal(sz.__szCalcExpireTime(h21 + 5 * 60, h21, h20), h21 + 20 * 60);  // 21:05 -> 21:20 (15m)
-  assert.equal(sz.__szCalcExpireTime(h21 + 12 * 60, h21, h20), h21 + 27 * 60); // 21:12 -> 21:27 (15m floor)
-  assert.equal(sz.__szCalcExpireTime(h21 + 20 * 60, h21, h20), h21 + 35 * 60); // 21:20 -> 21:35 (15m floor)
-  assert.equal(sz.__szCalcExpireTime(h21 + 55 * 60, h21, h20), h22 + 10 * 60); // 21:55 -> 22:10 (15m floor)
-
-  // Exhaustive 60-minute invariant check
-  for (let m = 0; m < 60; m++) {
-    const now = h21 + m * 60;
-    const ttlFresh = sz.__szCalcExpireTime(now, h21, h21) - now;
-    const ttlLag = sz.__szCalcExpireTime(now, h21, h20) - now;
-    assert.ok(ttlFresh >= 1800 && ttlFresh <= 4800, `fresh ttl out of range at :${m}: ${ttlFresh}`);
-    assert.ok(ttlLag >= 900 && ttlLag <= 1200, `lag ttl out of range at :${m}: ${ttlLag}`);
-  }
+  assert.equal(out5.metadata.expireTime - out5.metadata.readTime, 3600);
 });
 
 test("sz.11: Timeout on expired/empty primary enters 180s backoff, promotes neighbor cleanly, then escalates to 25m stale cooldown", async () => {

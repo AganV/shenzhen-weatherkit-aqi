@@ -2,7 +2,7 @@
 """
 从官方 iRingo WeatherKit (NSRingo/WeatherKit) 生成「深圳空气质量 · 官方直连版」Surge 脚本。
 
-版本：v4.0.0-beta5-sz.11
+版本：v4.0.0-beta5-sz.12
 用法：
   # 使用本地已缓存的纯净上游（默认 upstream/v4.0.0-beta5/）
   python3 scripts/patch_weatherkit.py
