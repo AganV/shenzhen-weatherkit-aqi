@@ -1,13 +1,13 @@
 /*
  * Shenzhen MEEB Direct Air Quality (US EPA 2024) Module for iRingo WeatherKit
- * Version: 4.0.0-beta5-sz.10
+ * Version: 4.0.0-beta5-sz.11
  *
  * Designed to be both:
  *   1. Embedded directly into iRingo WeatherKit response.bundle.js via patch_weatherkit.py
  *   2. Imported directly by Node.js unit/integration tests (tests/test_shenzhen_aqi.mjs)
  */
 
-const __SZ_VERSION = "sz.10";
+const __SZ_VERSION = "sz.11";
 const __SZ_LIST_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/hourList/street";
 const __SZ_NOW_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/presentHour/street";
 const __SZ_TREND_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/trend/street";
@@ -28,9 +28,9 @@ const __SZ_RT_STALE_COOLDOWN_S = 1500;// 25m cooldown when primary station is co
 const __SZ_HIST_BACKOFF_S = 600;      // 10m trend error backoff (up from 300s)
 const __SZ_RT_MAX_STALE_S = 9000;     // 2.5h (150m) hard staleness cutoff for primary presentHour
 const __SZ_HL_MAX_STALE_S = 10800;    // 3h (180m) staleness cutoff for hourList fallback
-const __SZ_EXPIRE_FRESH_S = 3600;     // 1h Apple Weather metadata.expireTime for fresh current-hour data
-const __SZ_EXPIRE_LAG_S = 1200;       // 20m metadata.expireTime when serving lagging (>65m) data
-const __SZ_FRESH_DATA_AGE_S = 3900;   // 65m threshold distinguishing fresh vs lagging observation
+const __SZ_EXPIRE_ALIGN_MIN = 20;     // Align Apple Weather refresh to :20 past the hour (after MEEB :17-:19 publish)
+const __SZ_EXPIRE_FRESH_MIN_S = 1800; // >=30m floor when serving current-hour data (max 80m, aligned to next :20)
+const __SZ_EXPIRE_LAG_MIN_S = 900;    // >=15m floor when serving previous-hour/lagging data (max 20m, aligned to cur :20)
 const __SZ_MAPS_RT_FRESH_S = 5400;    // 1.5h rt freshness acceptable for Maps probes
 const __SZ_HIST_WINDOW_S = 187200;    // 52h rolling history window
 
@@ -247,6 +247,14 @@ function __szExtractRow(x) {
 
 function __szIsValidRow(row, now, maxStaleS = __SZ_RT_MAX_STALE_S) {
   return !!(row && row.ts && Array.isArray(row.v) && now - row.ts <= maxStaleS && row.ts - now <= 3600);
+}
+
+function __szCalcExpireTime(now, curHour, dataTs) {
+  const alignS = __SZ_EXPIRE_ALIGN_MIN * 60;
+  if (dataTs >= curHour) {
+    return Math.max(now + __SZ_EXPIRE_FRESH_MIN_S, curHour + 3600 + alignS);
+  }
+  return Math.max(now + __SZ_EXPIRE_LAG_MIN_S, curHour + alignS);
 }
 
 function __szPruneLRU(obj, maxN) {
@@ -484,6 +492,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     cmp: "",
     ts: "",
     ageMin: null,
+    expMin: null,
     ms: 0,
     dirMs: 0,
     rtMs: 0,
@@ -532,20 +541,31 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     const histAllInit = __szReadStore(__SZ_HIST_KEY) || {};
     const hlCacheInit = __szReadStore(__SZ_HL_KEY);
 
-    // Promote first healthy nearby station not in 25m stale cooldown so a neighbor station
-    // gets the exact same first-class presentHour + rt-cur + parallel trend pipeline.
+    // Promote first healthy nearby station not in cooling (25m confirmed-stale cooldown OR 3m
+    // timeout backoff without valid RT cache) so a neighbor gets the exact same first-class
+    // presentHour + rt-cur + parallel trend pipeline without repeatedly hitting a dead/slow primary.
     const isStaleCooling = (stCode) => {
       const ent = rtAllInit[stCode];
       return !!(ent && typeof ent === "object" && ent.s && now - ent.s < __SZ_RT_STALE_COOLDOWN_S);
     };
+    const isErrCoolingNoCache = (stCode) => {
+      const ent = rtAllInit[stCode];
+      return !!(
+        ent && typeof ent === "object" && ent.e && now - ent.e < __SZ_RT_BACKOFF_S
+        && !__szIsValidRow(ent, now, __SZ_RT_MAX_STALE_S)
+      );
+    };
+    const isStationCooling = (stCode) => isStaleCooling(stCode) || isErrCoolingNoCache(stCode);
     let activeIdx = 0;
-    let promotedFromStale = false;
+    let promotedReason = "";
     if (!reqMeta.isAqOnly) {
       for (let idx = 0; idx < ranked.length; idx++) {
         if (ranked[idx][0] > 10.5) break;
-        if (!isStaleCooling(ranked[idx][1][0])) {
+        if (!isStationCooling(ranked[idx][1][0])) {
           activeIdx = idx;
-          promotedFromStale = idx > 0;
+          if (idx > 0) {
+            promotedReason = isStaleCooling(ranked[0][1][0]) ? "rt:promoted-from-stale" : "rt:promoted-from-backoff";
+          }
           break;
         }
       }
@@ -647,10 +667,12 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       }
     }
 
-    // Fallback only if every nearby station within 10.5km is simultaneously in stale cooldown
+    // Fallback only if every nearby station within 10.5km is simultaneously cooling
     const primStaleCooling = !rtFresh && !reqMeta.isAqOnly && isStaleCooling(primCode);
+    const primErrCooling = !rtFresh && !reqMeta.isAqOnly && !primStaleCooling && isErrCoolingNoCache(primCode);
+    const primCooling = primStaleCooling || primErrCooling;
 
-    // 3. History / yesterday comparison check (never fire 6x slow trend on Maps aq-only probes or stale-cooling station)
+    // 3. History / yesterday comparison check (never fire 6x slow trend on Maps aq-only probes or cooling station)
     const hEntryInit = histAllInit[primCode] && typeof histAllInit[primCode] === "object"
       ? histAllInit[primCode]
       : { u: now, e: 0, m: {} };
@@ -659,10 +681,10 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     const hasHistReady = rtData
       ? __szLookupHist(hMapInit, rtData.ts) !== null
       : (__szLookupHist(hMapInit, curHour) !== null && __szLookupHist(hMapInit, curHour - 3600) !== null);
-    const needHist = !reqMeta.isAqOnly && !primStaleCooling && !hasHistReady && !(hEntryInit.e && now - hEntryInit.e < __SZ_HIST_BACKOFF_S);
+    const needHist = !reqMeta.isAqOnly && !primCooling && !hasHistReady && !(hEntryInit.e && now - hEntryInit.e < __SZ_HIST_BACKOFF_S);
 
     const jobs = [];
-    if (!rtFresh && !reqMeta.isAqOnly && !primStaleCooling) {
+    if (!rtFresh && !reqMeta.isAqOnly && !primCooling) {
       const tRt = __szNowMs();
       jobs.push(
         __szPost(__SZ_NOW_URL, { pointCode: primCode }, timeoutMs).then(
@@ -683,7 +705,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
 
     let histSrc = hasHistReady
       ? "hist-hit"
-      : (reqMeta.isAqOnly ? "hist-skip-maps" : (needHist ? "hist-err" : "hist-backoff"));
+      : (reqMeta.isAqOnly ? "hist-skip-maps" : (needHist ? "hist-err" : (primCooling ? "hist-skip-cooling" : "hist-backoff")));
     let histErrFlag = hEntryInit.e || 0;
     const histNewMap = {};
     let primHistDirty = false;
@@ -692,6 +714,8 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
 
     if (primStaleCooling) {
       metric.err = "rt:stale-cooldown";
+    } else if (primErrCooling) {
+      metric.err = "rt:err-backoff";
     }
 
     if (jobs.length) {
@@ -799,13 +823,31 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
               ? (usedCachedSnap ? "hl-hit" : "hl-live")
               : (primStaleCooling
                 ? (usedCachedSnap ? "hl-stale-skip" : "hl-stale-live")
-                : (usedCachedSnap ? "hl-cache-fallback" : "hl-fallback"));
+                : (primErrCooling
+                  ? (usedCachedSnap ? "hl-backoff-skip" : "hl-backoff-live")
+                  : (usedCachedSnap ? "hl-cache-fallback" : "hl-fallback")));
             if (!reqMeta.isAqOnly && st[0] === primCode && (!rtPatch || !rtPatch.ts)) {
               rtPatch = { f: 0, u: now, e: now, s: rtConfirmedStale ? now : 0, ts: row.ts, v: row.v };
             }
             break;
           }
         }
+      }
+    }
+
+    // Concurrent-safe merge write back to RT cache (persisted even if all fallbacks fail so backoff/cooldown always sticks)
+    if (rtPatch) {
+      const latestRt = __szReadStore(__SZ_RT_KEY) || {};
+      const cur = latestRt[primCode];
+      const allowWrite = rtPatch.e === 0
+        ? (!cur || rtPatch.ts >= (cur.ts || 0))
+        : (!cur || (cur.f || 0) <= (rtEntry?.f || 0));
+      if (allowWrite) {
+        const mergedPatch = rtPatch.e === 0
+          ? rtPatch
+          : { ...rtPatch, e: Math.max(rtPatch.e || 0, cur?.e || 0), s: Math.max(rtPatch.s || 0, cur?.s || 0) };
+        latestRt[primCode] = mergedPatch;
+        __szWriteStore(__SZ_RT_KEY, __szPruneLRU(latestRt, __SZ_MAX_LRU));
       }
     }
 
@@ -836,19 +878,6 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     const pname = chosenSt[2] || code;
     const isGk = !!chosenSt[5];
     const hhmm = __szFmtHHMM(chosenData.ts);
-
-    // Concurrent-safe merge write back to RT cache
-    if (rtPatch) {
-      const latestRt = __szReadStore(__SZ_RT_KEY) || {};
-      const cur = latestRt[primCode];
-      const allowWrite = rtPatch.e === 0
-        ? (!cur || rtPatch.ts >= (cur.ts || 0))
-        : (!cur || (cur.f || 0) <= (rtEntry?.f || 0));
-      if (allowWrite) {
-        latestRt[primCode] = rtPatch;
-        __szWriteStore(__SZ_RT_KEY, __szPruneLRU(latestRt, __SZ_MAX_LRU));
-      }
-    }
 
     // Resolve yesterday comparison for the actually chosen station (including fallback neighbor stations!)
     let chosenHistNewMap = {};
@@ -943,8 +972,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     const lang = b.language || a?.qWeather?.weatherKitLanguage || "zh-CN";
     const ptype = isGk ? "nationalControl" : "streetStation";
     const detailUrl = `https://ep.meeb.sz.gov.cn:8443/ishenzhenair/PointDetail?pointCode=${encodeURIComponent(code)}&pointName=${encodeURIComponent(pname)}&county=${encodeURIComponent(county)}&pointype=${ptype}&v=2`;
-    const dataAgeS = Math.max(0, now - chosenData.ts);
-    const expireS = dataAgeS <= __SZ_FRESH_DATA_AGE_S ? __SZ_EXPIRE_FRESH_S : __SZ_EXPIRE_LAG_S;
+    const expireTime = __szCalcExpireTime(now, curHour, chosenData.ts);
     const out = {
       ...t,
       categoryIndex: calc.categoryIndex,
@@ -957,7 +985,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       metadata: {
         ...b,
         attributionUrl: detailUrl,
-        expireTime: now + expireS,
+        expireTime,
         language: lang,
         latitude: __szFiniteNum(b.latitude) ?? o,
         longitude: __szFiniteNum(b.longitude) ?? rLon,
@@ -970,7 +998,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       },
     };
 
-    if (promotedFromStale && !metric.err) metric.err = "rt:promoted-from-stale";
+    if (promotedReason && !metric.err) metric.err = promotedReason;
 
     metric.rt = rtSrc;
     metric.hist = histSrc;
@@ -982,6 +1010,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     metric.cmp = prevCmp;
     metric.ts = hhmm;
     metric.ageMin = Math.max(0, Math.round((now - chosenData.ts) / 60));
+    metric.expMin = Math.max(0, Math.round((expireTime - now) / 60));
     metric.ms = Math.max(0, Math.round(__szNowMs() - startMs));
 
     lg.info("✅ ShenzhenAQI", `[${rtSrc}/${histSrc}] ${county}·${pname} (${chosenDist.toFixed(2)}km) AQI=${out.index} cmp=${prevCmp} primary=${out.primaryPollutant} @${hhmm}`);
@@ -1015,6 +1044,7 @@ if (typeof module !== "undefined" && module.exports) {
     __szWgs2Gcj,
     __szDistKm,
     __szCalcEpa,
+    __szCalcExpireTime,
     __szCmpCat,
     __szPruneLRU,
     __szParseReqMeta,
