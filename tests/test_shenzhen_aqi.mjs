@@ -492,7 +492,7 @@ test("analyze_logs.py parses SZ_METRIC telemetry and daily summaries accurately"
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("P0-1 & P0-2: Primary stale >2.5h triggers 25m cooldown, accepts 3h hourList neighbor, and backfills neighbor yesterday cmp", async () => {
+test("P0-1, P0-2 & sz.10: Stale primary promotes neighbor to first-class presentHour, uses dynamic expireTime (1h/20m), and recovers cleanly", async () => {
   const h10 = sz.__szParseTs("2026-12-16 10:00:00");
   const nearLat = STATION_A_LAT_WGS + 0.02;
   const nearLon = STATION_A_LON_WGS + 0.02;
@@ -500,12 +500,11 @@ test("P0-1 & P0-2: Primary stale >2.5h triggers 25m cooldown, accepts 3h hourLis
   const [nLat, nLon] = sz.__szWgs2Gcj(nearLat, nearLon);
 
   let primaryRecovered = false;
-  let nowCalls = 0;
+  const nowStations = [];
   const trendStations = [];
 
   const env = makeMockEnv(h10 + 40 * 60, async (url, body) => {
     if (url === sz.__SZ_LIST_URL) {
-      // Primary is empty in hourList; neighbor is 2h40m old (<= 3h HL threshold, > 2.5h RT threshold)
       return {
         ok: true,
         statusCode: 200,
@@ -518,62 +517,85 @@ test("P0-1 & P0-2: Primary stale >2.5h triggers 25m cooldown, accepts 3h hourLis
       };
     }
     if (url === sz.__SZ_NOW_URL) {
-      nowCalls++;
-      if (!primaryRecovered) {
-        // Primary presentHour is 2h40m old (> 2.5h RT cutoff -> must be rejected as stale!)
+      nowStations.push(body.pointCode);
+      if (body.pointCode === "TEST_PRIM") {
+        if (!primaryRecovered) {
+          return {
+            ok: true,
+            statusCode: 200,
+            body: JSON.stringify({ data: { updateTime: fmtBjTime(h10 - 2 * 3600), pm25: "15" } }),
+          };
+        }
         return {
           ok: true,
           statusCode: 200,
-          body: JSON.stringify({ data: { updateTime: fmtBjTime(h10 - 2 * 3600), pm25: "15" } }),
+          body: JSON.stringify({ data: { updateTime: fmtBjTime(h10 + 2 * 3600), pm25: "12", pm10: "20", o3: "30", no2: "15", so2: "5", co: "0.6" } }),
         };
       }
-      return {
-        ok: true,
-        statusCode: 200,
-        body: JSON.stringify({ data: { updateTime: fmtBjTime(h10 + 3600), pm25: "12", pm10: "20", o3: "30", no2: "15", so2: "5", co: "0.6" } }),
-      };
+      if (body.pointCode === "TEST_NBR") {
+        return {
+          ok: true,
+          statusCode: 200,
+          body: JSON.stringify({ data: { updateTime: fmtBjTime(h10), pm25: "48", pm10: "72", o3: "42", no2: "24", so2: "5", co: "0.7" } }),
+        };
+      }
     }
     if (url === sz.__SZ_TREND_URL) {
       trendStations.push(body.pointCode);
-      // Yesterday for neighbor was clean (pm25=8 -> cat 1), today neighbor is pm25=45 (cat 3) => MUCH_WORSE
       const vals = { pm25: "8.0", pm10: "15", o3: "30", no2: "10", so2: "4", co: "0.4" };
-      return makeTrendResponse(h10, vals[body.aqiType] || "5");
+      return makeTrendResponse(h10 + 2 * 3600, vals[body.aqiType] || "5");
     }
     throw new Error(`unexpected ${url}`);
   });
 
-  // 1st call: primary >2.5h stale -> switches to 2h40m neighbor (valid under 3h HL cutoff) AND fetches neighbor's trend!
+  // 1st call (10:40): primary >2.5h stale -> falls back to 2h40m hourList neighbor, dynamic expireTime = 20m (1200s), backfills neighbor trend
   const out1 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
   assert.ok(out1);
-  assert.match(out1.metadata.providerName, /邻近正常站/);
-  assert.equal(out1.categoryIndex, 3);
+  assert.match(out1.metadata.providerName, /邻近正常站 \(08:00/);
   assert.equal(out1.previousDayComparison, "MUCH_WORSE");
-  assert.equal(nowCalls, 1);
+  assert.equal(out1.metadata.expireTime - out1.metadata.readTime, 1200);
+  assert.deepEqual(nowStations, ["TEST_PRIM"]);
   assert.ok(trendStations.includes("TEST_NBR"));
-  assert.equal(env.lastMetric().st, "TEST_NBR");
-  assert.equal(env.lastMetric().hist, "hist-live");
 
-  // 2nd call 5m later (inside 25m stale cooldown): MUST skip presentHour (0 calls!) and hit neighbor hist-hit (0 trend calls!)
-  const trendBefore = trendStations.length;
+  // 2nd call (10:45, inside 25m cooldown): promotes TEST_NBR to first-class presentHour -> gets fresh 10:00 + expireTime=3600s + hist-hit!
+  const trendBefore2 = trendStations.length;
   env.advanceSec(300);
   const out2 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
   assert.ok(out2);
-  assert.match(out2.metadata.providerName, /邻近正常站/);
+  assert.match(out2.metadata.providerName, /邻近正常站 \(10:00/);
   assert.equal(out2.previousDayComparison, "MUCH_WORSE");
-  assert.equal(nowCalls, 1);
-  assert.equal(trendStations.length, trendBefore);
-  assert.equal(env.lastMetric().rt, "hl-stale-skip");
+  assert.equal(out2.metadata.expireTime - out2.metadata.readTime, 3600);
+  assert.deepEqual(nowStations, ["TEST_PRIM", "TEST_NBR"]);
+  assert.equal(trendStations.length, trendBefore2);
+  assert.equal(env.lastMetric().rt, "rt-live");
   assert.equal(env.lastMetric().hist, "hist-hit");
-  assert.equal(env.lastMetric().rtMs, 0);
+  assert.equal(env.lastMetric().err, "rt:promoted-from-stale");
 
-  // 3rd call 26m later (cooldown expired) with primary recovered -> automatically switches back to primary!
-  primaryRecovered = true;
-  env.setClockSec(h10 + 3600 + 25 * 60);
+  // 3rd call (10:47, inside 25m cooldown): hits TEST_NBR rt-cur with 0 network calls!
+  env.advanceSec(120);
   const out3 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
   assert.ok(out3);
-  assert.match(out3.metadata.providerName, /主站停更/);
-  assert.equal(nowCalls, 2);
+  assert.match(out3.metadata.providerName, /邻近正常站 \(10:00/);
+  assert.deepEqual(nowStations, ["TEST_PRIM", "TEST_NBR"]);
+  assert.equal(env.lastMetric().rt, "rt-cur");
+  assert.equal(env.lastMetric().rtMs, 0);
+
+  // 4th call (11:12, cooldown expired, primary STILL dead): probes TEST_PRIM once, re-arms cooldown, serves cached TEST_NBR rt-neighbor-fallback (10:00, not 08:00 hourList!)
+  env.setClockSec(h10 + 72 * 60);
+  const out4 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
+  assert.ok(out4);
+  assert.match(out4.metadata.providerName, /邻近正常站 \(10:00/);
+  assert.equal(env.lastMetric().rt, "rt-neighbor-fallback");
+  assert.equal(out4.metadata.expireTime - out4.metadata.readTime, 1200); // 72m old > 65m -> 20m expireTime
+
+  // 5th call (12:25, cooldown expired, primary RECOVERED): automatically switches back to TEST_PRIM with fresh 12:00!
+  primaryRecovered = true;
+  env.setClockSec(h10 + 2 * 3600 + 25 * 60);
+  const out5 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
+  assert.ok(out5);
+  assert.match(out5.metadata.providerName, /主站停更 \(12:00/);
   assert.equal(env.lastMetric().rt, "rt-live");
+  assert.equal(out5.metadata.expireTime - out5.metadata.readTime, 3600);
 });
 
 test("Built Surge bundles in dist/ pass Node syntax check", () => {
