@@ -333,10 +333,10 @@ test("Apple Maps pan storm: 1 city-wide hourList serves multiple stations with 0
   assert.equal(env.lastMetric().rt, "hl-hit");
 });
 
-test("Official server freeze >3h still respects 5-min rt-wait debounce", async () => {
+test("Official server freeze within 2.5h still respects 5-min rt-wait debounce", async () => {
   const h00 = sz.__szParseTs("2026-12-12 00:00:00");
   let nowCalls = 0;
-  const env = makeMockEnv(h00 + 4 * 3600 + 20 * 60, async (url) => {
+  const env = makeMockEnv(h00 + 2 * 3600 + 10 * 60, async (url) => {
     if (url === sz.__SZ_LIST_URL) return makeHourListResponse(h00);
     if (url === sz.__SZ_NOW_URL) {
       nowCalls++;
@@ -490,6 +490,90 @@ test("analyze_logs.py parses SZ_METRIC telemetry and daily summaries accurately"
   assert.equal(rep.telemetry.modes["aq-only"], 1);
   assert.equal(rep.telemetry.latency_ms.hourList.p50, 270);
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("P0-1 & P0-2: Primary stale >2.5h triggers 25m cooldown, accepts 3h hourList neighbor, and backfills neighbor yesterday cmp", async () => {
+  const h10 = sz.__szParseTs("2026-12-16 10:00:00");
+  const nearLat = STATION_A_LAT_WGS + 0.02;
+  const nearLon = STATION_A_LON_WGS + 0.02;
+  const [aLat, aLon] = sz.__szWgs2Gcj(STATION_A_LAT_WGS, STATION_A_LON_WGS);
+  const [nLat, nLon] = sz.__szWgs2Gcj(nearLat, nearLon);
+
+  let primaryRecovered = false;
+  let nowCalls = 0;
+  const trendStations = [];
+
+  const env = makeMockEnv(h10 + 40 * 60, async (url, body) => {
+    if (url === sz.__SZ_LIST_URL) {
+      // Primary is empty in hourList; neighbor is 2h40m old (<= 3h HL threshold, > 2.5h RT threshold)
+      return {
+        ok: true,
+        statusCode: 200,
+        body: JSON.stringify({
+          data: [
+            { pointCode: "TEST_PRIM", county: "光明区", pointName: "主站停更", latitude: aLat, longitude: aLon, hierarchy: "4", updateTime: null, pm25: null },
+            { pointCode: "TEST_NBR", county: "光明区", pointName: "邻近正常站", latitude: nLat, longitude: nLon, hierarchy: "4", updateTime: fmtBjTime(h10 - 2 * 3600), pm25: "45", pm10: "70", o3: "40", no2: "25", so2: "5", co: "0.7" },
+          ],
+        }),
+      };
+    }
+    if (url === sz.__SZ_NOW_URL) {
+      nowCalls++;
+      if (!primaryRecovered) {
+        // Primary presentHour is 2h40m old (> 2.5h RT cutoff -> must be rejected as stale!)
+        return {
+          ok: true,
+          statusCode: 200,
+          body: JSON.stringify({ data: { updateTime: fmtBjTime(h10 - 2 * 3600), pm25: "15" } }),
+        };
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        body: JSON.stringify({ data: { updateTime: fmtBjTime(h10 + 3600), pm25: "12", pm10: "20", o3: "30", no2: "15", so2: "5", co: "0.6" } }),
+      };
+    }
+    if (url === sz.__SZ_TREND_URL) {
+      trendStations.push(body.pointCode);
+      // Yesterday for neighbor was clean (pm25=8 -> cat 1), today neighbor is pm25=45 (cat 3) => MUCH_WORSE
+      const vals = { pm25: "8.0", pm10: "15", o3: "30", no2: "10", so2: "4", co: "0.4" };
+      return makeTrendResponse(h10, vals[body.aqiType] || "5");
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+
+  // 1st call: primary >2.5h stale -> switches to 2h40m neighbor (valid under 3h HL cutoff) AND fetches neighbor's trend!
+  const out1 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
+  assert.ok(out1);
+  assert.match(out1.metadata.providerName, /邻近正常站/);
+  assert.equal(out1.categoryIndex, 3);
+  assert.equal(out1.previousDayComparison, "MUCH_WORSE");
+  assert.equal(nowCalls, 1);
+  assert.ok(trendStations.includes("TEST_NBR"));
+  assert.equal(env.lastMetric().st, "TEST_NBR");
+  assert.equal(env.lastMetric().hist, "hist-live");
+
+  // 2nd call 5m later (inside 25m stale cooldown): MUST skip presentHour (0 calls!) and hit neighbor hist-hit (0 trend calls!)
+  const trendBefore = trendStations.length;
+  env.advanceSec(300);
+  const out2 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
+  assert.ok(out2);
+  assert.match(out2.metadata.providerName, /邻近正常站/);
+  assert.equal(out2.previousDayComparison, "MUCH_WORSE");
+  assert.equal(nowCalls, 1);
+  assert.equal(trendStations.length, trendBefore);
+  assert.equal(env.lastMetric().rt, "hl-stale-skip");
+  assert.equal(env.lastMetric().hist, "hist-hit");
+  assert.equal(env.lastMetric().rtMs, 0);
+
+  // 3rd call 26m later (cooldown expired) with primary recovered -> automatically switches back to primary!
+  primaryRecovered = true;
+  env.setClockSec(h10 + 3600 + 25 * 60);
+  const out3 = await sz.__szInjectAirQuality({}, DEFAULT_SETTINGS, { qWeather: { latitude: STATION_A_LAT_WGS, longitude: STATION_A_LON_WGS } }, FULL_REQ_CTX);
+  assert.ok(out3);
+  assert.match(out3.metadata.providerName, /主站停更/);
+  assert.equal(nowCalls, 2);
+  assert.equal(env.lastMetric().rt, "rt-live");
 });
 
 test("Built Surge bundles in dist/ pass Node syntax check", () => {

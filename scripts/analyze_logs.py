@@ -154,7 +154,7 @@ def analyze_directory(log_dir: Path, days: int) -> Dict[str, Any]:
             "max": round(max(vals) if vals else 0.0, 1),
         }
 
-    cache_hit_tags = {"rt-cur", "rt-grace", "hl-cur", "hl-hit", "rt-maps", "rt-wait", "rt-backoff"}
+    cache_hit_tags = {"rt-cur", "rt-grace", "hl-cur", "hl-hit", "hl-stale-skip", "rt-maps", "rt-wait", "rt-backoff"}
     zero_net_hits = sum(c for k, c in rt_counts.items() if k in cache_hit_tags)
     total_m = len(metrics)
 

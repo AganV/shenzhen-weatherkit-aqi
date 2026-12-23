@@ -1,13 +1,13 @@
 /*
  * Shenzhen MEEB Direct Air Quality (US EPA 2024) Module for iRingo WeatherKit
- * Version: 4.0.0-beta5-sz.6
+ * Version: 4.0.0-beta5-sz.9
  *
  * Designed to be both:
  *   1. Embedded directly into iRingo WeatherKit response.bundle.js via patch_weatherkit.py
- *   2. Imported directly by Node.js unit/integration tests (surge/test_shenzhen_aqi.mjs)
+ *   2. Imported directly by Node.js unit/integration tests (tests/test_shenzhen_aqi.mjs)
  */
 
-const __SZ_VERSION = "sz.8";
+const __SZ_VERSION = "sz.9";
 const __SZ_LIST_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/hourList/street";
 const __SZ_NOW_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/presentHour/street";
 const __SZ_TREND_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/trend/street";
@@ -22,12 +22,14 @@ const __SZ_GRACE_MIN = 17;
 const __SZ_DIR_TTL_S = 86400;      // 24h station directory cache
 const __SZ_HL_TTL_S = 600;         // 10m city-wide hourList snapshot cache
 const __SZ_HL_FALLBACK_TTL_S = 900;// 15m snapshot acceptable for fallback
-const __SZ_RT_WAIT_S = 300;        // 5m probe debounce
-const __SZ_RT_BACKOFF_S = 180;     // 3m error backoff (up from 90s)
-const __SZ_HIST_BACKOFF_S = 600;   // 10m trend error backoff (up from 300s)
-const __SZ_MAX_STALE_S = 21600;    // 6h hard staleness cutoff
-const __SZ_MAPS_RT_FRESH_S = 5400; // 1.5h rt freshness acceptable for Maps probes
-const __SZ_HIST_WINDOW_S = 187200; // 52h rolling history window
+const __SZ_RT_WAIT_S = 300;           // 5m probe debounce
+const __SZ_RT_BACKOFF_S = 180;        // 3m error backoff (up from 90s)
+const __SZ_RT_STALE_COOLDOWN_S = 1500;// 25m cooldown when primary station is confirmed stale/offline
+const __SZ_HIST_BACKOFF_S = 600;      // 10m trend error backoff (up from 300s)
+const __SZ_RT_MAX_STALE_S = 9000;     // 2.5h (150m) hard staleness cutoff for primary presentHour
+const __SZ_HL_MAX_STALE_S = 10800;    // 3h (180m) staleness cutoff for hourList fallback
+const __SZ_MAPS_RT_FRESH_S = 5400;    // 1.5h rt freshness acceptable for Maps probes
+const __SZ_HIST_WINDOW_S = 187200;    // 52h rolling history window
 
 const __SZ_METRICS = ["pm25", "pm10", "o3", "no2", "so2", "co"];
 const __SZ_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
@@ -240,8 +242,8 @@ function __szExtractRow(x) {
   return v.every((val) => val === null) ? null : { ts, v };
 }
 
-function __szIsValidRow(row, now) {
-  return !!(row && row.ts && Array.isArray(row.v) && now - row.ts <= __SZ_MAX_STALE_S && row.ts - now <= 3600);
+function __szIsValidRow(row, now, maxStaleS = __SZ_RT_MAX_STALE_S) {
+  return !!(row && row.ts && Array.isArray(row.v) && now - row.ts <= maxStaleS && row.ts - now <= 3600);
 }
 
 function __szPruneLRU(obj, maxN) {
@@ -547,7 +549,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     };
 
     const primHlRow = getHlRow(primCode, hlSnapFresh);
-    const validPrimHl = __szIsValidRow(primHlRow, now) ? primHlRow : null;
+    const validPrimHl = __szIsValidRow(primHlRow, now, __SZ_HL_MAX_STALE_S) ? primHlRow : null;
 
     let rtFresh = false;
     let rtSrc = "rt-live";
@@ -556,7 +558,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     let liveHlSnap = dirRes.snap;
 
     // 1. Check existing per-station rt cache & fresh city-wide hourList snapshot
-    if (rtEntry && rtEntry.ts && Array.isArray(rtEntry.v) && __szIsValidRow(rtEntry, now)) {
+    if (rtEntry && rtEntry.ts && Array.isArray(rtEntry.v) && __szIsValidRow(rtEntry, now, __SZ_RT_MAX_STALE_S)) {
       const age = now - (rtEntry.f || 0);
       const hasCur = rtEntry.ts >= curHour;
       const hasPrev = rtEntry.ts >= curHour - 3600;
@@ -568,7 +570,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
         rtFresh = true;
         rtSrc = "hl-cur";
         rtData = validPrimHl;
-        rtPatch = { f: now, u: now, e: 0, ts: validPrimHl.ts, v: validPrimHl.v };
+        rtPatch = { f: now, u: now, e: 0, s: 0, ts: validPrimHl.ts, v: validPrimHl.v };
       } else if (minOfHour < __SZ_GRACE_MIN && hasPrev) {
         rtFresh = true;
         rtSrc = "rt-grace";
@@ -578,7 +580,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
         rtSrc = "rt-maps";
         rtData = { ts: rtEntry.ts, v: rtEntry.v };
       } else if (age < __SZ_RT_WAIT_S) {
-        // Freeze protection: respect 5m probe debounce even if official site froze > 3h (up to 6h hard cap)
+        // Respect 5m probe debounce while data is still within 2.5h validity window
         rtFresh = true;
         rtSrc = "rt-wait";
         rtData = { ts: rtEntry.ts, v: rtEntry.v };
@@ -591,7 +593,7 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       rtFresh = true;
       rtSrc = "hl-cur";
       rtData = validPrimHl;
-      rtPatch = { f: now, u: now, e: 0, ts: validPrimHl.ts, v: validPrimHl.v };
+      rtPatch = { f: now, u: now, e: 0, s: 0, ts: validPrimHl.ts, v: validPrimHl.v };
     }
 
     // 2. Apple Maps / AQ-only fast path: use ~280ms city-wide hourList instead of 3s presentHour + 6x trend
@@ -608,11 +610,11 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
           __szSaveHourListCaches(now, hlRes);
           liveHlSnap = hlRes.snap;
           const row = hlRes.snap[primCode];
-          if (__szIsValidRow(row, now)) {
+          if (__szIsValidRow(row, now, __SZ_HL_MAX_STALE_S)) {
             rtFresh = true;
             rtSrc = "hl-live";
             rtData = row;
-            if (row.ts >= curHour) rtPatch = { f: now, u: now, e: 0, ts: row.ts, v: row.v };
+            if (row.ts >= curHour) rtPatch = { f: now, u: now, e: 0, s: 0, ts: row.ts, v: row.v };
           }
         } catch (hlErr) {
           metric.hlMs = Math.max(0, Math.round(__szNowMs() - tHl));
@@ -622,7 +624,10 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       }
     }
 
-    // 3. History / yesterday comparison check (never fire 6x slow trend on Maps aq-only probes)
+    // Check if primary station is in 25m stale cooldown (recently confirmed offline/stale > 2.5h)
+    const primStaleCooling = !rtFresh && !reqMeta.isAqOnly && !!(rtEntry?.s && now - rtEntry.s < __SZ_RT_STALE_COOLDOWN_S);
+
+    // 3. History / yesterday comparison check (never fire 6x slow trend on Maps aq-only probes or stale-cooling primary)
     const hEntryInit = histAllInit[primCode] && typeof histAllInit[primCode] === "object"
       ? histAllInit[primCode]
       : { u: now, e: 0, m: {} };
@@ -631,10 +636,10 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
     const hasHistReady = rtData
       ? __szLookupHist(hMapInit, rtData.ts) !== null
       : (__szLookupHist(hMapInit, curHour) !== null && __szLookupHist(hMapInit, curHour - 3600) !== null);
-    const needHist = !reqMeta.isAqOnly && !hasHistReady && !(hEntryInit.e && now - hEntryInit.e < __SZ_HIST_BACKOFF_S);
+    const needHist = !reqMeta.isAqOnly && !primStaleCooling && !hasHistReady && !(hEntryInit.e && now - hEntryInit.e < __SZ_HIST_BACKOFF_S);
 
     const jobs = [];
-    if (!rtFresh && !reqMeta.isAqOnly) {
+    if (!rtFresh && !reqMeta.isAqOnly && !primStaleCooling) {
       const tRt = __szNowMs();
       jobs.push(
         __szPost(__SZ_NOW_URL, { pointCode: primCode }, timeoutMs).then(
@@ -658,8 +663,13 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       : (reqMeta.isAqOnly ? "hist-skip-maps" : (needHist ? "hist-err" : "hist-backoff"));
     let histErrFlag = hEntryInit.e || 0;
     const histNewMap = {};
-    let histDirty = false;
+    let primHistDirty = false;
     let rtFetchErr = "";
+    let rtConfirmedStale = false;
+
+    if (primStaleCooling) {
+      metric.err = "rt:stale-cooldown";
+    }
 
     if (jobs.length) {
       const settled = await Promise.all(jobs);
@@ -668,12 +678,13 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
           metric.rtMs = it.ms;
           if (it.ok) {
             const row = __szExtractRow(it.d);
-            if (__szIsValidRow(row, now)) {
+            if (__szIsValidRow(row, now, __SZ_RT_MAX_STALE_S)) {
               rtData = row;
               rtSrc = "rt-live";
-              rtPatch = { f: now, u: now, e: 0, ts: row.ts, v: row.v };
+              rtPatch = { f: now, u: now, e: 0, s: 0, ts: row.ts, v: row.v };
             } else {
               rtFetchErr = "invalid/stale presentHour row";
+              rtConfirmedStale = true;
             }
           } else {
             rtFetchErr = it.err || "presentHour failed";
@@ -694,19 +705,19 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
             histSrc = "hist-err";
             lg.warn("ShenzhenAQI", `trend failed (0/${__SZ_METRICS.length}) for ${primSt[2]} in ${it.ms}ms`);
           }
-          histDirty = true;
+          primHistDirty = true;
         }
       }
 
       if (!rtFresh && !rtData && !reqMeta.isAqOnly) {
         metric.err = rtFetchErr ? `rt:${rtFetchErr}` : "rt:empty";
-        if (rtEntry && __szIsValidRow(rtEntry, now)) {
+        if (rtEntry && __szIsValidRow(rtEntry, now, __SZ_RT_MAX_STALE_S)) {
           rtData = { ts: rtEntry.ts, v: rtEntry.v };
           rtSrc = "rt-stale";
-          rtPatch = { ...rtEntry, e: now, u: now };
+          rtPatch = { ...rtEntry, e: now, s: rtConfirmedStale ? now : (rtEntry.s || 0), u: now };
           lg.warn("ShenzhenAQI", `presentHour failed (${rtFetchErr}, ${metric.rtMs}ms) -> rt-stale ${primSt[2]} @${__szFmtHHMM(rtEntry.ts)}`);
         } else {
-          rtPatch = { ...(rtEntry || {}), e: now, u: now };
+          rtPatch = { ...(rtEntry || {}), e: now, s: rtConfirmedStale ? now : (rtEntry?.s || 0), u: now };
           lg.warn("ShenzhenAQI", `presentHour failed (${rtFetchErr}, ${metric.rtMs}ms) -> trying hourList fallback for ${primSt[2]}`);
         }
       }
@@ -741,15 +752,17 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
         for (const [dist, st] of ranked) {
           if (dist > 10.5) break;
           const row = getHlRow(st[0], fallbackSnap);
-          if (__szIsValidRow(row, now)) {
+          if (__szIsValidRow(row, now, __SZ_HL_MAX_STALE_S)) {
             chosenSt = st;
             chosenDist = dist;
             chosenData = row;
             rtSrc = reqMeta.isAqOnly
               ? (usedCachedSnap ? "hl-hit" : "hl-live")
-              : (usedCachedSnap ? "hl-cache-fallback" : "hl-fallback");
+              : (primStaleCooling
+                ? (usedCachedSnap ? "hl-stale-skip" : "hl-stale-live")
+                : (usedCachedSnap ? "hl-cache-fallback" : "hl-fallback"));
             if (!reqMeta.isAqOnly && st[0] === primCode && (!rtPatch || !rtPatch.ts)) {
-              rtPatch = { f: 0, u: now, e: now, ts: row.ts, v: row.v };
+              rtPatch = { f: 0, u: now, e: now, s: rtConfirmedStale ? now : 0, ts: row.ts, v: row.v };
             }
             break;
           }
@@ -798,22 +811,84 @@ async function __szInjectAirQuality(t, i, a, reqCtx) {
       }
     }
 
-    const combinedMap = code === primCode ? { ...hMapInit, ...histNewMap } : { ...(histAllInit[code]?.m || {}) };
+    // Resolve yesterday comparison for the actually chosen station (including fallback neighbor stations!)
+    let chosenHistNewMap = {};
+    let chosenHistErrFlag = 0;
+    let chosenHistDirty = false;
+    let combinedMap;
+
+    if (code === primCode) {
+      combinedMap = { ...hMapInit, ...histNewMap };
+      chosenHistErrFlag = histErrFlag;
+      chosenHistDirty = primHistDirty;
+    } else {
+      const fbEntry = histAllInit[code] && typeof histAllInit[code] === "object" ? histAllInit[code] : { u: now, e: 0, m: {} };
+      const fbMapInit = fbEntry.m && typeof fbEntry.m === "object" ? { ...fbEntry.m } : {};
+      chosenHistErrFlag = fbEntry.e || 0;
+      const fbHasHist = __szLookupHist(fbMapInit, chosenData.ts) !== null;
+      if (fbHasHist) {
+        histSrc = "hist-hit";
+      } else if (reqMeta.isAqOnly) {
+        histSrc = "hist-skip-maps";
+      } else if (fbEntry.e && now - fbEntry.e < __SZ_HIST_BACKOFF_S) {
+        histSrc = "hist-backoff";
+      } else {
+        const elapsedMs = Math.max(0, Math.round(__szNowMs() - startMs));
+        const fbHistBudget = Math.min(3000, Math.max(0, 6800 - elapsedMs));
+        if (fbHistBudget >= 1200) {
+          const tFbHist = __szNowMs();
+          const fbRes = await Promise.allSettled(
+            __SZ_METRICS.map((m) => __szPost(__SZ_TREND_URL, { pointCode: code, timeType: "hour", aqiType: m }, fbHistBudget)),
+          );
+          const fbMs = Math.max(0, Math.round(__szNowMs() - tFbHist));
+          metric.histMs += fbMs;
+          const okCount = __szMergeTrendRes(fbRes, chosenData.ts - __SZ_HIST_WINDOW_S, chosenHistNewMap);
+          metric.histOk = okCount;
+          if (okCount === __SZ_METRICS.length) {
+            chosenHistErrFlag = 0;
+            histSrc = "hist-live";
+          } else if (okCount > 0) {
+            chosenHistErrFlag = now;
+            histSrc = "hist-partial";
+            lg.warn("ShenzhenAQI", `fallback trend partial (${okCount}/${__SZ_METRICS.length}) for ${pname} in ${fbMs}ms`);
+          } else {
+            chosenHistErrFlag = now;
+            histSrc = "hist-err";
+            lg.warn("ShenzhenAQI", `fallback trend failed (0/${__SZ_METRICS.length}) for ${pname} in ${fbMs}ms`);
+          }
+          chosenHistDirty = true;
+        } else {
+          histSrc = "hist-budget-skip";
+        }
+      }
+      combinedMap = { ...fbMapInit, ...chosenHistNewMap };
+    }
+
     if (combinedMap[String(chosenData.ts)] !== calc.categoryIndex) {
       combinedMap[String(chosenData.ts)] = calc.categoryIndex;
-      histDirty = true;
+      chosenHistDirty = true;
     }
     const yCat = __szLookupHist(combinedMap, chosenData.ts);
     if (yCat === null && (histSrc === "hist-live" || histSrc === "hist-partial")) histSrc = "hist-null";
     const prevCmp = __szCmpCat(calc.categoryIndex, yCat);
 
-    if (histDirty) {
+    if (chosenHistDirty || (primHistDirty && code !== primCode)) {
       const latestHist = __szReadStore(__SZ_HIST_KEY) || {};
-      const prevSt = latestHist[code] && typeof latestHist[code] === "object" ? latestHist[code] : { u: now, e: 0, m: {} };
-      const mergedM = { ...(prevSt.m && typeof prevSt.m === "object" ? prevSt.m : {}), ...(code === primCode ? histNewMap : {}) };
-      mergedM[String(chosenData.ts)] = calc.categoryIndex;
       const cut = now - __SZ_HIST_WINDOW_S;
-      latestHist[code] = { u: now, e: code === primCode ? histErrFlag : (prevSt.e || 0), m: mergedM };
+      if (primHistDirty && code !== primCode) {
+        const prevPrim = latestHist[primCode] && typeof latestHist[primCode] === "object" ? latestHist[primCode] : { u: now, e: 0, m: {} };
+        const mergedPrim = { ...(prevPrim.m && typeof prevPrim.m === "object" ? prevPrim.m : {}), ...histNewMap };
+        latestHist[primCode] = { u: now, e: histErrFlag, m: mergedPrim };
+      }
+      if (chosenHistDirty) {
+        const prevSt = latestHist[code] && typeof latestHist[code] === "object" ? latestHist[code] : { u: now, e: 0, m: {} };
+        const mergedM = {
+          ...(prevSt.m && typeof prevSt.m === "object" ? prevSt.m : {}),
+          ...(code === primCode ? histNewMap : chosenHistNewMap),
+        };
+        mergedM[String(chosenData.ts)] = calc.categoryIndex;
+        latestHist[code] = { u: now, e: chosenHistErrFlag, m: mergedM };
+      }
       for (const k of Object.keys(latestHist)) {
         const m = latestHist[k]?.m;
         if (m) {
