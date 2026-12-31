@@ -2,16 +2,16 @@
 """
 从官方 iRingo WeatherKit (NSRingo/WeatherKit) 生成「深圳空气质量 · 官方直连版」Surge 脚本。
 
-版本：v4.0.0-beta5-sz.12
+版本：v4.1.0-sz.1
 用法：
-  # 使用本地已缓存的纯净上游（默认 upstream/v4.0.0-beta5/）
+  # 使用本地已缓存的纯净上游（默认 upstream/v4.1.0/）
   python3 scripts/patch_weatherkit.py
 
   # 指定上游路径
   python3 scripts/patch_weatherkit.py <upstream_response.bundle.js> <upstream_request.bundle.js>
 
-  # 从 GitHub Release 拉取指定上游版本并合并补丁（例如未来发布 v4.0.0-beta6 / v4.0.0）
-  python3 scripts/patch_weatherkit.py --fetch-upstream v4.0.0-beta5
+  # 从 GitHub Release 拉取指定上游版本并合并补丁（例如未来发布 v4.2.0）
+  python3 scripts/patch_weatherkit.py --fetch-upstream v4.1.0
 """
 
 from __future__ import annotations
@@ -25,34 +25,29 @@ import sys
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_UPSTREAM_TAG = "v4.0.0-beta5"
+DEFAULT_UPSTREAM_TAG = "v4.1.0"
 UPSTREAM_BASE = REPO_ROOT / "upstream"
 SHENZHEN_JS_PATH = REPO_ROOT / "src" / "shenzhen_aqi.js"
 DIST_DIR = REPO_ROOT / "dist"
 GITHUB_RELEASE_URL = "https://github.com/NSRingo/WeatherKit/releases/download/{tag}/{asset}"
 
-CI_ENTRY_ANCHOR = "async function ci(t,s){const a=new URL(t.url);"
-AQ_FN_ANCHOR = "async function _i(t,i,s,a){"
+FETCH_FN_PATTERN = re.compile(r"async function ([a-zA-Z_$][\w$]*)\(e,s=\{\}\)\{switch\(typeof e\)")
+ENTRY_ANCHOR = "async function xi(t,s){const n=new URL(t.url);"
+AQ_FN_ANCHOR = 'case"airQuality":d?.airQuality(),c.airQuality=await async function(t,i,s,n){'
 AQ_RETURN_ANCHOR = "e.debug(`airQuality: ${JSON.stringify(t,null,2)}`),t}"
-WK2_NEXTHOUR_ASSIGN_ANCHOR = "b.forecastNextHour=await hi(b.forecastNextHour,o,h);"
 
 # Capture request context (api / dataSets / User-Agent) + handle /ishenzhenair/PointDetail deep link
-SZ_CI_HOOK = (
+SZ_ENTRY_HOOK = (
     'globalThis.__szReqCtx={url:t.url,ua:t.headers?.["User-Agent"]||t.headers?.["user-agent"]||"",'
-    'api:a.pathname.split("/").filter(Boolean)[1]||""};'
-    'const __szDl=__szInjectDeepLinkHtml(a,s);if(__szDl)return __szDl;'
+    'api:n.pathname.split("/").filter(Boolean)[1]||""};'
+    'const __szDl=__szInjectDeepLinkHtml(n,s);if(__szDl)return __szDl;'
 )
 
-# Fix iRingo v4.0.0-beta5 WK2 forecastNextHour undefined assignment -> `forecastNextHour must be an object`
-# Must be an expression (preceded by comma in minified switch case)
-WK2_NEXTHOUR_ASSIGN_FIX = (
-    "((__szNh)=>{__szNh?b.forecastNextHour=__szNh:delete b.forecastNextHour})(await hi(b.forecastNextHour,o,h));"
-)
+# Guard against non-finite float / string numbers on non-Shenzhen fallback airQuality before WK3 FlatBuffer encoding
+AQ_RETURN_FIX = "t=__szSanitizeAirQuality(t,n),e.debug(`airQuality: ${JSON.stringify(t,null,2)}`),t}"
 
-# Fix iRingo v4.0.0-beta5 WK3 Invalid WK3 float on fallback unsupported locations
-AQ_RETURN_FIX = "t=__szSanitizeAirQuality(t,a),e.debug(`airQuality: ${JSON.stringify(t,null,2)}`),t}"
-
-# Fix iRingo v4.0.0-beta5 issue #115:
+# Defensive fixes still not covered in upstream v4.1.0 (ColorfulClouds minutely probability & precipitation sentence matching):
+# Note: WK2 forecastNextHour undefined assignment and WK3 endTime=0 are natively fixed in v4.1.0 and intentionally removed.
 WK3_PROB_ANCHOR = "e.result.minutely.probability=e.result.minutely.probability.map(t=>Math.round(100*t));"
 WK3_PROB_FIX = (
     "const __szP=Array.isArray(e?.result?.minutely?.probability)?e.result.minutely.probability:[],"
@@ -63,15 +58,11 @@ WK3_PROB_FIX = (
 WK3_PTYPE_MAP_ANCHOR = 'PrecipitationType:{"晴朗":"CLEAR","雨夹雪":"SLEET",rain:"RAIN","雨":"RAIN",snow:"SNOW","雪":"SNOW","冰雹":"HAIL"}'
 WK3_PTYPE_MAP_FIX = 'PrecipitationType:{"晴朗":"CLEAR","雨夹雪":"SLEET",rain:"RAIN","雨":"RAIN","降水":"RAIN",precipitation:"RAIN",snow:"SNOW","雪":"SNOW","冰雹":"HAIL"}'
 
-WK3_PTYPE_FN_ANCHOR = 'static PrecipitationType(t){e.info("☑️ PrecipitationType",`sentence: ${t}`);const i=Object.entries($e.#f.PrecipitationType).find(([e])=>t.includes(e))?.[1]??"CLEAR";return e.info(`✅ PrecipitationType: ${i}`),i}'
-WK3_PTYPE_FN_FIX = 'static PrecipitationType(t){e.info("☑️ PrecipitationType",`sentence: ${t}`);const s=String(t??"").toLowerCase(),i=Object.entries($e.#f.PrecipitationType).find(([e])=>s.includes(e.toLowerCase()))?.[1]??"CLEAR";return e.info(`✅ PrecipitationType: ${i}`),i}'
+WK3_PTYPE_FN_ANCHOR = 'static PrecipitationType(t){e.info("☑️ PrecipitationType",`sentence: ${t}`);const i=Object.entries(_i.#f.PrecipitationType).find(([e])=>t.includes(e))?.[1]??"CLEAR";return e.info(`✅ PrecipitationType: ${i}`),i}'
+WK3_PTYPE_FN_FIX = 'static PrecipitationType(t){e.info("☑️ PrecipitationType",`sentence: ${t}`);const s=String(t??"").toLowerCase(),i=Object.entries(_i.#f.PrecipitationType).find(([e])=>s.includes(e.toLowerCase()))?.[1]??"CLEAR";return e.info(`✅ PrecipitationType: ${i}`),i}'
 
-WK3_MINUTE_ANCHOR = 'const a=$e.PrecipitationType(i);return t=t.map((t,e)=>{if(t.precipitationIntensity=Math.trunc(1e6*t.precipitationIntensity)/1e6,t.perceivedPrecipitationIntensity=$e.#y(t.precipitationIntensity,s),t.perceivedPrecipitationIntensity>2){switch(a){case"RAIN":t.condition="HEAVY_RAIN";break;case"SNOW":t.condition="HEAVY_SNOW";break;default:t.condition=a}t.summaryCondition=a,t.clear=!1}else if(t.perceivedPrecipitationIntensity>1){switch(a){case"RAIN":t.condition="RAIN";break;case"SNOW":t.condition="SNOW";break;default:t.condition=a}t.summaryCondition=a,t.clear=!1}else if(t.perceivedPrecipitationIntensity>.1){switch(a){case"RAIN":t.condition="DRIZZLE";break;case"SNOW":t.condition="FLURRIES";break;default:t.condition=a}t.summaryCondition=a,t.clear=!1}else if(t.perceivedPrecipitationIntensity>0){switch(a){case"RAIN":t.condition="POSSIBLE_DRIZZLE";break;case"SNOW":t.condition="POSSIBLE_FLURRIES";break;default:t.condition=`POSSIBLE_${a}`}t.summaryCondition=a,t.clear=!1}'
-WK3_MINUTE_FIX = 'const __szRaw=$e.PrecipitationType(i),a="CLEAR"===__szRaw?"RAIN":__szRaw;return t=t.map((t,e)=>{if(t.precipitationIntensity=Math.trunc(1e6*t.precipitationIntensity)/1e6,t.perceivedPrecipitationIntensity=$e.#y(t.precipitationIntensity,s),t.perceivedPrecipitationIntensity>2){switch(a){case"RAIN":t.condition="HEAVY_RAIN";break;case"SNOW":t.condition="HEAVY_SNOW";break;default:t.condition=a}t.summaryCondition=a,t.clear=!1}else if(t.perceivedPrecipitationIntensity>1){switch(a){case"RAIN":t.condition="RAIN";break;case"SNOW":t.condition="SNOW";break;default:t.condition=a}t.summaryCondition=a,t.clear=!1}else if(t.perceivedPrecipitationIntensity>.1){switch(a){case"RAIN":t.condition="DRIZZLE";break;case"SNOW":t.condition="FLURRIES";break;default:t.condition=a}t.summaryCondition=a,t.clear=!1}else if(t.perceivedPrecipitationIntensity>0){switch(a){case"RAIN":t.condition="POSSIBLE_DRIZZLE";break;case"SNOW":t.condition="POSSIBLE_FLURRIES";break;default:t.condition=`POSSIBLE_${a}`}t.summaryCondition=a,t.clear=!1}'
-
-# Fix iRingo v4.0.0-beta5 WK3 optional endTime=0 bug:
-WK3_NEXTHOUR_ENDTIME_ANCHOR = 'return a?.metadata&&(a.metadata={...t?.metadata,...a.metadata},t={...t,...a},t.metadata.providerLogo||=m(t.metadata.providerName),e.debug(`forecastNextHour: ${JSON.stringify(t,null,2)}`)),e.info("✅ InjectForecastNextHour"),t}'
-WK3_NEXTHOUR_ENDTIME_FIX = 'if(a?.metadata){a.metadata={...t?.metadata,...a.metadata},t={...t,...a},t.metadata.providerLogo||=m(t.metadata.providerName);if("v3"===(s?.colorfulClouds?.version||s?.qWeather?.version)){if(Array.isArray(t.summary))t.summary=t.summary.map(x=>{const r={...x};return 0===r.endTime&&delete r.endTime,r});if(Array.isArray(t.condition))t.condition=t.condition.map(x=>{const r={...x};return 0===r.endTime&&delete r.endTime,r})}e.debug(`forecastNextHour: ${JSON.stringify(t,null,2)}`)}return e.info("✅ InjectForecastNextHour"),t}'
+WK3_MINUTE_ANCHOR = 'static Minute(t=[],i="",s="mmph"){e.info("☑️ Minute");const n=_i.PrecipitationType(i);return t=t.map((t,e)=>{if(t.precipitationIntensity=Math.trunc(1e6*t.precipitationIntensity)/1e6,t.perceivedPrecipitationIntensity=_i.#y(t.precipitationIntensity,s),t.perceivedPrecipitationIntensity>2){switch(n){case"RAIN":t.condition="HEAVY_RAIN";break;case"SNOW":t.condition="HEAVY_SNOW";break;default:t.condition=n}t.summaryCondition=n,t.clear=!1}else if(t.perceivedPrecipitationIntensity>1){switch(n){case"RAIN":t.condition="RAIN";break;case"SNOW":t.condition="SNOW";break;default:t.condition=n}t.summaryCondition=n,t.clear=!1}else if(t.perceivedPrecipitationIntensity>.1){switch(n){case"RAIN":t.condition="DRIZZLE";break;case"SNOW":t.condition="FLURRIES";break;default:t.condition=n}t.summaryCondition=n,t.clear=!1}else if(t.perceivedPrecipitationIntensity>0){switch(n){case"RAIN":t.condition="POSSIBLE_DRIZZLE";break;case"SNOW":t.condition="POSSIBLE_FLURRIES";break;default:t.condition=`POSSIBLE_${n}`}t.summaryCondition=n,t.clear=!1}'
+WK3_MINUTE_FIX = 'static Minute(t=[],i="",s="mmph"){e.info("☑️ Minute");const __szRaw=_i.PrecipitationType(i),n="CLEAR"===__szRaw?"RAIN":__szRaw;return t=t.map((t,e)=>{if(t.precipitationIntensity=Math.trunc(1e6*t.precipitationIntensity)/1e6,t.perceivedPrecipitationIntensity=_i.#y(t.precipitationIntensity,s),t.perceivedPrecipitationIntensity>2){switch(n){case"RAIN":t.condition="HEAVY_RAIN";break;case"SNOW":t.condition="HEAVY_SNOW";break;default:t.condition=n}t.summaryCondition=n,t.clear=!1}else if(t.perceivedPrecipitationIntensity>1){switch(n){case"RAIN":t.condition="RAIN";break;case"SNOW":t.condition="SNOW";break;default:t.condition=n}t.summaryCondition=n,t.clear=!1}else if(t.perceivedPrecipitationIntensity>.1){switch(n){case"RAIN":t.condition="DRIZZLE";break;case"SNOW":t.condition="FLURRIES";break;default:t.condition=n}t.summaryCondition=n,t.clear=!1}else if(t.perceivedPrecipitationIntensity>0){switch(n){case"RAIN":t.condition="POSSIBLE_DRIZZLE";break;case"SNOW":t.condition="POSSIBLE_FLURRIES";break;default:t.condition=`POSSIBLE_${n}`}t.summaryCondition=n,t.clear=!1}'
 
 
 def load_shenzhen_helper_js() -> str:
@@ -113,18 +104,22 @@ def verify_js_syntax(path: Path) -> None:
 
 def patch(upstream_response: Path, upstream_request: Path) -> None:
     raw = upstream_response.read_text(encoding="utf-8")
-    helper_js = load_shenzhen_helper_js()
+    fetch_matches = FETCH_FN_PATTERN.findall(raw)
+    if len(fetch_matches) != 1:
+        raise RuntimeError(f"Expected 1 upstream fetch helper match, found {len(fetch_matches)}: {fetch_matches}")
+    upstream_fetch_fn = fetch_matches[0]
+    print(f"  [OK]   FETCH_FN ({upstream_fetch_fn})")
+
+    helper_js = f"\nconst __szUpstreamFetch={upstream_fetch_fn};\n" + load_shenzhen_helper_js()
 
     replacements = [
-        ("CI_ENTRY_ANCHOR", CI_ENTRY_ANCHOR, CI_ENTRY_ANCHOR + SZ_CI_HOOK, True),
-        ("AQ_FN_ANCHOR", AQ_FN_ANCHOR, helper_js + AQ_FN_ANCHOR + "const __sz=await __szInjectAirQuality(t,i,a);if(__sz)return __sz;", True),
+        ("ENTRY_ANCHOR", ENTRY_ANCHOR, helper_js + ENTRY_ANCHOR + SZ_ENTRY_HOOK, True),
+        ("AQ_FN_ANCHOR", AQ_FN_ANCHOR, AQ_FN_ANCHOR + "const __sz=await __szInjectAirQuality(t,i,n);if(__sz)return __sz;", True),
         ("AQ_RETURN_ANCHOR", AQ_RETURN_ANCHOR, AQ_RETURN_FIX, True),
-        ("WK2_NEXTHOUR_ASSIGN_ANCHOR", WK2_NEXTHOUR_ASSIGN_ANCHOR, WK2_NEXTHOUR_ASSIGN_FIX, False),
         ("WK3_PROB_ANCHOR", WK3_PROB_ANCHOR, WK3_PROB_FIX, False),
         ("WK3_PTYPE_MAP_ANCHOR", WK3_PTYPE_MAP_ANCHOR, WK3_PTYPE_MAP_FIX, False),
         ("WK3_PTYPE_FN_ANCHOR", WK3_PTYPE_FN_ANCHOR, WK3_PTYPE_FN_FIX, False),
         ("WK3_MINUTE_ANCHOR", WK3_MINUTE_ANCHOR, WK3_MINUTE_FIX, False),
-        ("WK3_NEXTHOUR_ENDTIME_ANCHOR", WK3_NEXTHOUR_ENDTIME_ANCHOR, WK3_NEXTHOUR_ENDTIME_FIX, False),
     ]
 
     patched = raw

@@ -1,6 +1,6 @@
 # 深圳空气质量 · Apple WeatherKit Surge 模块 (US EPA 2024 直连版)
 
-基于 [**iRingo / WeatherKit**](https://github.com/NSRingo/WeatherKit) (`v4.0.0-beta5`) 定制的 Surge 模块，同时兼容 **WeatherKit v2**（watchOS / 旧版系统）与 **WeatherKit v3**（iOS / iPadOS / macOS 26–27）。
+基于 [**iRingo / WeatherKit**](https://github.com/NSRingo/WeatherKit) (`v4.1.0`) 定制的 Surge 模块，同时兼容 **WeatherKit v2**（watchOS / 旧版系统）与 **WeatherKit v3**（iOS / iPadOS / macOS 26–27 FlatBuffer & JSON）。
 
 在**深圳全市（含深汕特别合作区）**范围内，直接请求**深圳市生态环境局**官方站点实时接口，按 GPS（自动 WGS-84 → GCJ-02 纠偏）匹配最近的有效监测站，并严格按照 **US EPA 2024 标准（EPA-454/B-24-002）** 实时换算 6 项污染物分指数与综合 AQI 写入 Apple 天气与 Apple 地图。离开深圳范围后自动零开销回退至 iRingo 原版逻辑。
 
@@ -41,10 +41,8 @@ https://raw.githubusercontent.com/AganV/shenzhen-weatherkit-aqi/main/Shenzhen.We
 
 3. **超时预算隔离与上游补丁**
    - Surge v2/v3 脚本显式声明 `timeout=8`，默认单站请求超时 `4500ms`、兜底 `hourList` 限制 `1500ms`，彻底避免触发 Surge 默认 5 秒 `[Script Timeout]` 强杀。
-   - 顺手修复 iRingo `v4.0.0-beta5` 已知编码问题：
-     - WK2 `forecastNextHour` 为空时不再写入 `undefined`（消除 `forecastNextHour must be an object` 告警）。
-     - WK3 非深圳不支持位置回退时自动清洗非有限浮点（消除 `Invalid WK3 float` 编码失败）。
-     - WK3 分钟级降水概率与可选 `endTime=0` 兼容修复。
+   - 合并上游 `v4.1.0` 完整 8 种未来一小时降水启停分段提示、v2 降雪修复、彩云云量/风向与和风 CO/AQI 修正，以及单项数据集解析失败自动保留原数据的容错机制。
+   - 保留针对非深圳回退浮点校验的 `__szSanitizeAirQuality` 兜底及彩云分钟级降水文案/概率防御补丁。
 
 4. **内置结构化可观测性（`SZ_METRIC`）**
    - 所有超时、部分失败与降级路径均输出 `WARN` 告警（在默认 `LogLevel=WARN` 下可见）。
@@ -99,7 +97,7 @@ node --test tests/test_shenzhen_aqi.mjs
 
 ```bash
 # 下载指定上游 Release、自动打入深圳直连与兼容补丁、并执行 node --check 校验
-python3 scripts/patch_weatherkit.py --fetch-upstream v4.0.0-beta5
+python3 scripts/patch_weatherkit.py --fetch-upstream v4.1.0
 
 # 运行完整测试套件确认无回归
 node --test tests/test_shenzhen_aqi.mjs

@@ -1,13 +1,13 @@
 /*
  * Shenzhen MEEB Direct Air Quality (US EPA 2024) Module for iRingo WeatherKit
- * Version: 4.0.0-beta5-sz.12
+ * Version: 4.1.0-sz.1
  *
  * Designed to be both:
  *   1. Embedded directly into iRingo WeatherKit response.bundle.js via patch_weatherkit.py
  *   2. Imported directly by Node.js unit/integration tests (tests/test_shenzhen_aqi.mjs)
  */
 
-const __SZ_VERSION = "sz.12";
+const __SZ_VERSION = "4.1.0-sz.1";
 const __SZ_LIST_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/hourList/street";
 const __SZ_NOW_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/presentHour/street";
 const __SZ_TREND_URL = "https://ep.meeb.sz.gov.cn:8443/api2/pspair/airQuality/point/monitor/trend/street";
@@ -62,7 +62,10 @@ function __szLog() {
 
 function __szFetch(req) {
   if (__szRtOverride?.fetch) return __szRtOverride.fetch(req);
-  return n(req);
+  if (typeof __szUpstreamFetch === "function") return __szUpstreamFetch(req);
+  if (typeof a === "function") return a(req);
+  if (typeof n === "function") return n(req);
+  throw new Error("No upstream fetch runtime available");
 }
 
 function __szReadStore(k) {

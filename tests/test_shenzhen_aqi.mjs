@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
@@ -736,4 +737,116 @@ test("Built Surge bundles in dist/ pass Node syntax check", () => {
   for (const name of ["response.bundle.js", "request.bundle.js"]) {
     execFileSync(process.execPath, ["--check", path.join(REPO_ROOT, "dist", name)]);
   }
+});
+
+test("Built dist/response.bundle.js executes end-to-end in Surge v3 JSON runtime without minified-name regressions", async () => {
+  const bundleCode = fs.readFileSync(path.join(REPO_ROOT, "dist", "response.bundle.js"), "utf-8");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const curHour = 3600 * Math.floor(nowSec / 3600);
+  const store = new Map();
+  const logs = [];
+  let donePayload = null;
+
+  const [aLat, aLon] = sz.__szWgs2Gcj(STATION_A_LAT_WGS, STATION_A_LON_WGS);
+  const donePromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("bundle $done timeout")), 5000);
+    const sandbox = {
+      console: {
+        log: (...a) => logs.push(a.join(" ")),
+        info: (...a) => logs.push(a.join(" ")),
+        warn: (...a) => logs.push(a.join(" ")),
+        error: (...a) => logs.push(a.join(" ")),
+        debug: (...a) => logs.push(a.join(" ")),
+      },
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      DataView,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Number,
+      String,
+      Object,
+      Array,
+      RegExp,
+      Error,
+      TypeError,
+      RangeError,
+      setTimeout,
+      clearTimeout,
+      encodeURIComponent,
+      decodeURIComponent,
+      $environment: { "surge-version": "6.0.0" },
+      $script: { startTime: Date.now() / 1000 },
+      $argument: 'Shenzhen.Enabled="true"&Shenzhen.Timeout="4500"&Shenzhen.MetricsLog="true"&DataSets="airQuality"&Storage="Argument"&LogLevel="WARN"',
+      $persistentStore: {
+        read: (k) => (store.has(k) ? store.get(k) : null),
+        write: (v, k) => { store.set(k, v); return true; },
+      },
+      $request: {
+        url: `https://weatherkit.apple.com/api/v3/weather/zh-Hans-CN/${STATION_A_LAT_WGS}/${STATION_A_LON_WGS}?dataSets=airQuality&country=CN`,
+        headers: { "User-Agent": "WeatherKit_Maps_iOS_Version 27.3" },
+      },
+      $response: {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ airQuality: { metadata: { temporarilyUnavailable: true } } }),
+      },
+      $httpClient: {
+        post: (req, cb) => {
+          if (req.url === sz.__SZ_LIST_URL) {
+            cb(null, { status: 200, headers: {} }, JSON.stringify({
+              data: [{
+                pointCode: "SMOKE_01",
+                county: "福田区",
+                pointName: "冒烟测试站",
+                latitude: aLat,
+                longitude: aLon,
+                hierarchy: "1",
+                updateTime: fmtBjTime(curHour),
+                pm25: "21",
+                pm10: "33",
+                o3: "40",
+                no2: "22",
+                so2: "8",
+                co: "0.8",
+              }],
+            }));
+            return;
+          }
+          cb(new Error(`unexpected POST ${req.url}`));
+        },
+        get: (req, cb) => cb(new Error(`unexpected GET ${req.url}`)),
+      },
+      $done: (res) => {
+        clearTimeout(timer);
+        donePayload = res;
+        resolve(res);
+      },
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(bundleCode, sandbox, { filename: "dist/response.bundle.js" });
+  });
+
+  await donePromise;
+  assert.ok(donePayload && typeof donePayload.body === "string");
+  const parsed = JSON.parse(donePayload.body);
+  assert.ok(parsed.airQuality, "airQuality missing from v3 JSON output");
+  assert.equal(parsed.airQuality.categoryIndex, 2);
+  assert.match(parsed.airQuality.metadata.providerName, /冒烟测试站.*US EPA 2024/);
+  assert.equal(parsed.airQuality.metadata.temporarilyUnavailable, false);
+  assert.equal(parsed.airQuality.metadata.expireTime - parsed.airQuality.metadata.readTime, 3600);
+  const metricLine = logs.find((l) => l.includes("[SZ_METRIC]"));
+  assert.ok(metricLine, `expected SZ_METRIC log, got: ${logs.join("\n")}`);
+  const m = JSON.parse(metricLine.slice(metricLine.indexOf("{")));
+  assert.equal(m.v, sz.__SZ_VERSION);
+  assert.equal(m.name, "冒烟测试站");
+  assert.equal(m.rt, "hl-cur");
 });

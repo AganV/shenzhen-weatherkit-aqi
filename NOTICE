@@ -12,7 +12,6 @@ Summary of modifications applied to upstream iRingo WeatherKit bundles:
      Apple Maps aq-only fast path, and structured [SZ_METRIC] telemetry.
   2. Added /ishenzhenair/PointDetail mobile web deep-link helper for direct
      station navigation from Apple Weather attribution links.
-  3. Applied compatibility patches for iRingo v4.0.0-beta5:
-     - WK2 forecastNextHour undefined assignment guard
-     - WK3 airQuality non-finite float sanitizer
-     - WK3 minutely precipitation probability & endTime=0 fixes
+  3. Applied compatibility patches for iRingo v4.1.0:
+     - WK3 airQuality non-finite float sanitizer for non-Shenzhen fallbacks
+     - ColorfulClouds minutely probability & precipitation sentence matching guards
